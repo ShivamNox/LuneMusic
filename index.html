@@ -3076,6 +3076,308 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             isLoading: false
         };
 
+        const appHistorySnapshots = new Map();
+        let appHistorySequence = 0;
+        let routeRestoreSequence = 0;
+        let trendingPlaylistRequest = 0;
+        let trendingAlbumRequest = 0;
+        let isApplyingRoute = false;
+
+        function cloneHistoryValue(value) {
+            return JSON.parse(JSON.stringify(value, (key, item) =>
+                item instanceof Set ? { __historySet: Array.from(item) } : item
+            ), (key, item) =>
+                item && Array.isArray(item.__historySet) ? new Set(item.__historySet) : item
+            );
+        }
+
+        function getActiveTabName() {
+            return document.querySelector('.content-section.active')?.id || 'home';
+        }
+
+        function buildAppRoute(query = '') {
+            const pathname = location.protocol === 'file:' ? location.pathname : '/';
+            return query ? `${pathname}?${query}` : pathname;
+        }
+
+        function getTabRoute(tabName) {
+            const routes = {
+                home: buildAppRoute(),
+                'trending-playlists': buildAppRoute('playlists'),
+                'trending-albums': buildAppRoute('albums'),
+                'search-results': buildAppRoute('tab=search'),
+                queue: buildAppRoute('queue'),
+                'my-playlists': buildAppRoute('mylist')
+            };
+            return routes[tabName] || '/';
+        }
+
+        function getContextRoute(ctx, page = ctx.currentPage || 0) {
+            const params = new URLSearchParams();
+            if (ctx.type === 'search') {
+                params.set('search', ctx.query || '');
+                params.set('type', ctx.searchType || 'songs');
+            } else if (ctx.type === 'playlist') {
+                params.set('playlistid', ctx.id);
+            } else if (ctx.type === 'album') {
+                params.set('albumid', ctx.id);
+            } else if (ctx.type === 'artist') {
+                params.set('artistid', ctx.id);
+            } else {
+                return getTabRoute(getActiveTabName());
+            }
+            if (page > 0) params.set('page', page);
+            return buildAppRoute(params.toString());
+        }
+
+        function activateCategoryChip(sectionId, category) {
+            const chips = document.querySelectorAll(`#${sectionId} .chip`);
+            chips.forEach(chip => {
+                chip.classList.toggle('active', chip.getAttribute('onclick')?.includes(`'${category}'`) || false);
+            });
+        }
+
+        function captureAppSnapshot(tabOverride) {
+            const activeSection = tabOverride
+                ? document.getElementById(tabOverride)
+                : document.querySelector('.content-section.active');
+            const activeModal = document.querySelector('.modal.active');
+            return {
+                tab: activeSection?.id || 'home',
+                sectionHTML: activeSection?.innerHTML || '',
+                context: cloneHistoryValue(currentContext),
+                queue: cloneHistoryValue(queue),
+                currentIndex,
+                currentSong: currentSong ? cloneHistoryValue(currentSong) : null,
+                isPlaying: Boolean(currentSong && !audio.paused),
+                currentTime: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+                playerExpanded,
+                activeModalId: activeModal?.id || null,
+                activeModalHTML: activeModal?.innerHTML || '',
+                fullscreenActive: document.getElementById('fullscreenPlayer')?.classList.contains('active') || false,
+                fullscreenQueueOpen: document.getElementById('fullscreenPlayer')?.classList.contains('queue-open') || false,
+                searchInput: document.getElementById('searchInput')?.value || '',
+                searchInputMobile: document.getElementById('searchInputMobile')?.value || '',
+                searchType: document.getElementById('searchType')?.value || 'songs',
+                searchTypeMobile: document.getElementById('searchTypeMobile')?.value || 'songs',
+                scrollY: window.scrollY
+            };
+        }
+
+        function saveHistorySnapshot(key, tabOverride) {
+            if (!key) return;
+            appHistorySnapshots.set(key, captureAppSnapshot(tabOverride));
+        }
+
+        function saveCurrentHistorySnapshot(tabOverride) {
+            const state = history.state || {};
+            const key = state.luneMusicKey || `lune-${Date.now()}-${++appHistorySequence}`;
+            history.replaceState({ ...state, luneMusic: true, luneMusicKey: key }, '', location.href);
+            saveHistorySnapshot(key, tabOverride);
+        }
+
+        function navigateAppRoute(url, replace = false) {
+            const target = new URL(url, location.href);
+            const targetPath = `${target.pathname}${target.search}${target.hash}`;
+            const currentPath = `${location.pathname}${location.search}${location.hash}`;
+            if (targetPath === currentPath) {
+                saveCurrentHistorySnapshot();
+                return;
+            }
+
+            saveCurrentHistorySnapshot();
+            const currentState = history.state || {};
+            const key = replace
+                ? currentState.luneMusicKey || `lune-${Date.now()}-${++appHistorySequence}`
+                : `lune-${Date.now()}-${++appHistorySequence}`;
+            const state = replace
+                ? { ...currentState, luneMusic: true, luneMusicKey: key }
+                : {
+                    luneMusic: true,
+                    luneMusicKey: key,
+                    luneMusicPreviousKey: currentState.luneMusicKey || null
+                };
+            if (replace) {
+                history.replaceState(state, '', targetPath);
+            } else {
+                history.pushState(state, '', targetPath);
+            }
+            appHistorySnapshots.set(key, replace ? captureAppSnapshot() : null);
+        }
+
+        function closeRouteToPrevious(fallbackRoute) {
+            const previousKey = history.state?.luneMusicPreviousKey;
+            if (previousKey && appHistorySnapshots.has(previousKey)) history.back();
+            else navigateAppRoute(fallbackRoute, true);
+        }
+
+        function updateCurrentAppRoute(url) {
+            const target = new URL(url, location.href);
+            const targetPath = `${target.pathname}${target.search}${target.hash}`;
+            const state = history.state || {};
+            const key = state.luneMusicKey || `lune-${Date.now()}-${++appHistorySequence}`;
+            history.replaceState({ ...state, luneMusic: true, luneMusicKey: key }, '', targetPath);
+            appHistorySnapshots.set(key, captureAppSnapshot());
+        }
+
+        async function restoreAppSnapshot(snapshot, restoreSequence) {
+            isApplyingRoute = true;
+            try {
+                document.querySelectorAll('.content-section').forEach(section => section.classList.remove('active'));
+                const section = document.getElementById(snapshot.tab);
+                if (section) {
+                    section.innerHTML = snapshot.sectionHTML;
+                    section.classList.add('active');
+                }
+
+                const tabOrder = ['home', 'trending-playlists', 'trending-albums', 'search-results', 'queue', 'my-playlists'];
+                document.querySelectorAll('.nav-tabs .tab').forEach((tab, index) => {
+                    tab.classList.toggle('active', tabOrder[index] === snapshot.tab);
+                });
+
+                currentContext = cloneHistoryValue(snapshot.context);
+                currentContext.loadedIds = currentContext.loadedIds instanceof Set
+                    ? currentContext.loadedIds
+                    : new Set(currentContext.loadedIds || []);
+                queue = cloneHistoryValue(snapshot.queue);
+                currentIndex = snapshot.currentIndex;
+                playerExpanded = snapshot.playerExpanded;
+
+                document.querySelectorAll('.modal').forEach(modal => modal.classList.remove('active'));
+                if (snapshot.activeModalId) {
+                    const modal = document.getElementById(snapshot.activeModalId);
+                    if (modal) {
+                        modal.innerHTML = snapshot.activeModalHTML;
+                        modal.classList.add('active');
+                    }
+                }
+                document.body.style.overflow = snapshot.activeModalId ? 'hidden' : '';
+                const fullscreenPlayer = document.getElementById('fullscreenPlayer');
+                fullscreenPlayer.classList.toggle('active', snapshot.fullscreenActive);
+                fullscreenPlayer.classList.toggle('queue-open', snapshot.fullscreenQueueOpen);
+                document.getElementById('playerFull').classList.toggle('active', snapshot.playerExpanded);
+                document.getElementById('searchInput').value = snapshot.searchInput;
+                document.getElementById('searchInputMobile').value = snapshot.searchInputMobile;
+                document.getElementById('searchType').value = snapshot.searchType;
+                document.getElementById('searchTypeMobile').value = snapshot.searchTypeMobile;
+
+                if (snapshot.currentSong) {
+                    currentSong = cloneHistoryValue(snapshot.currentSong);
+                    updatePlayerUI();
+                    updateFullscreenPlayerUI();
+                    await playSongFromData(currentSong, snapshot.currentIndex);
+                    if (restoreSequence !== routeRestoreSequence) return;
+                    if (!snapshot.isPlaying) audio.pause();
+                    if (snapshot.currentTime > 0) {
+                        const restoreTime = () => {
+                            audio.currentTime = Math.min(snapshot.currentTime, audio.duration || snapshot.currentTime);
+                        };
+                        if (audio.readyState >= 1) restoreTime();
+                        else audio.addEventListener('loadedmetadata', restoreTime, { once: true });
+                    }
+                } else {
+                    currentSong = null;
+                    audio.pause();
+                    isPlaying = false;
+                    document.getElementById('playerImgMini').src = 'https://via.placeholder.com/50';
+                    document.getElementById('playerTitleMini').textContent = 'No song playing';
+                    document.getElementById('playerArtistMini').textContent = 'Select a song to play';
+                    document.getElementById('favoriteIcon').className = 'far fa-heart';
+                    updatePlayPauseButtons();
+                }
+
+                updateQueueDisplay();
+                updateBadges();
+                requestAnimationFrame(() => window.scrollTo(0, snapshot.scrollY || 0));
+            } finally {
+                if (restoreSequence === routeRestoreSequence) isApplyingRoute = false;
+            }
+        }
+
+        async function restoreRouteFromLocation() {
+            const restoreSequence = ++routeRestoreSequence;
+            const params = new URLSearchParams(location.search);
+            const page = Math.max(0, Number.parseInt(params.get('page') || '0', 10) || 0);
+            document.querySelectorAll('.modal.active').forEach(modal => modal.classList.remove('active'));
+            document.getElementById('mobileSearchModal')?.classList.remove('active');
+            document.body.style.overflow = '';
+            isApplyingRoute = true;
+            try {
+                if (params.has('song')) {
+                    const songId = params.get('song');
+                    const song = await fetchSongById(songId);
+                    if (restoreSequence !== routeRestoreSequence) return;
+                    if (song) await playSongFromData(song);
+                    else showToast('Song not found', 'error');
+                } else if (params.has('playlistid')) {
+                    const playlistId = params.get('playlistid');
+                    if (params.get('local') === '1') {
+                        const playlist = playlists.find(item => String(item.id) === playlistId);
+                        if (playlist) {
+                            switchTab('my-playlists', true);
+                            viewUserPlaylist(playlist);
+                        }
+                        else {
+                            switchTab('my-playlists', true);
+                            showToast('Playlist not found', 'error');
+                        }
+                    } else {
+                        await loadOnlinePlaylist(playlistId, '', params.get('name') || '');
+                        if (restoreSequence !== routeRestoreSequence) return;
+                        for (let index = 0; index < page && restoreSequence === routeRestoreSequence; index++) await loadMore();
+                    }
+                } else if (params.has('albumid')) {
+                    await loadAlbum(params.get('albumid'), params.get('name') || 'Album');
+                    if (restoreSequence !== routeRestoreSequence) return;
+                } else if (params.has('artistid')) {
+                    await loadArtistSongs(params.get('artistid'), params.get('name') || 'Artist');
+                    if (restoreSequence !== routeRestoreSequence) return;
+                    for (let index = 0; index < page && restoreSequence === routeRestoreSequence; index++) await loadMore();
+                } else if (params.has('search')) {
+                    await performSearch(params.get('search') || '', params.get('type') || 'songs');
+                    if (restoreSequence !== routeRestoreSequence) return;
+                    for (let index = 0; index < page && restoreSequence === routeRestoreSequence; index++) await loadMore();
+                } else if (params.has('playlists')) {
+                    switchTab('trending-playlists', true);
+                    activateCategoryChip('trending-playlists', params.get('category') || 'all');
+                    await loadTrendingPlaylists(params.get('category') || 'all');
+                    if (restoreSequence !== routeRestoreSequence) return;
+                } else if (params.has('albums')) {
+                    switchTab('trending-albums', true);
+                    activateCategoryChip('trending-albums', params.get('category') || 'all');
+                    await loadTrendingAlbums(params.get('category') || 'all');
+                    if (restoreSequence !== routeRestoreSequence) return;
+                } else if (params.has('mylist')) {
+                    switchTab('my-playlists', true);
+                } else if (params.has('queue')) {
+                    switchTab('queue', true);
+                } else if (params.has('favorites')) {
+                    openFavorites();
+                } else if (params.has('recent')) {
+                    openRecentlyPlayed();
+                } else {
+                    const tab = params.get('tab');
+                    if (tab === 'search') switchTab('search-results', true);
+                    else switchTab('home', true);
+                }
+                if (restoreSequence === routeRestoreSequence) saveCurrentHistorySnapshot();
+            } finally {
+                if (restoreSequence === routeRestoreSequence) isApplyingRoute = false;
+            }
+        }
+
+        window.addEventListener('popstate', async event => {
+            const restoreSequence = ++routeRestoreSequence;
+            const key = event.state?.luneMusicKey;
+            const snapshot = key ? appHistorySnapshots.get(key) : null;
+            const songId = new URLSearchParams(location.search).get('song');
+            if (snapshot && songId && String(snapshot.currentSong?.id) === songId) {
+                await restoreAppSnapshot(snapshot, restoreSequence);
+            } else {
+                await restoreRouteFromLocation();
+            }
+        });
+
         let settings = JSON.parse(localStorage.getItem('settings')) || {
             audioQuality: 'high',
             playbackSpeed: 1
@@ -3218,7 +3520,6 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                 themeIcon.className = savedTheme === 'light' ? 'fas fa-moon' : 'fas fa-sun';
             }
 
-            loadHome();
             setupAudioListeners();
             setupSearchListener();
             setupMobileSearchListener();
@@ -3226,6 +3527,13 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             updateStats();
             updateBadges();
             loadSettings();
+            history.replaceState({
+                ...(history.state || {}),
+                luneMusic: true,
+                luneMusicKey: `lune-${Date.now()}-${++appHistorySequence}`
+            }, '', location.href);
+            loadHome();
+            restoreRouteFromLocation();
         }
 
         // ✅ AUDIO LISTENERS
@@ -3377,6 +3685,12 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             // ✅ Scroll to top immediately
             scrollToTop(false);
 
+            if (!isApplyingRoute) {
+                const params = new URLSearchParams({ search: query, type });
+                navigateAppRoute(buildAppRoute(params.toString()));
+            }
+            const historyKey = history.state?.luneMusicKey;
+
             currentContext = {
                 type: 'search',
                 id: null,
@@ -3394,12 +3708,17 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                 query: query,
                 loadedIds: new Set()
             };
+            const searchContext = currentContext;
 
-            switchTab('search-results');
+            switchTab('search-results', true);
             showLoading('searchResultsGrid');
             document.getElementById('loadMoreContainer').classList.remove('active');
 
             hideYouTubeSection();
+            document.getElementById('searchInput').value = query;
+            document.getElementById('searchType').value = type;
+            document.getElementById('searchInputMobile').value = query;
+            document.getElementById('searchTypeMobile').value = type;
 
 
             let endpoint = '';
@@ -3429,6 +3748,7 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             }
 
             const [saavnData, youtubeData] = await Promise.all(promises);
+            if (currentContext !== searchContext) return;
 
             // ========== DISPLAY SAAVN RESULTS ==========
             if (saavnData?.data?.results && saavnData.data.results.length > 0) {
@@ -3507,6 +3827,7 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                     <span><i class="fas fa-check-circle"></i> Showing ${saavnData?.data?.results?.length || 0} results</span>
                 `;
             }
+            saveHistorySnapshot(historyKey, 'search-results');
         }
             
 
@@ -3856,6 +4177,15 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             }
         }
 
+        async function fetchSongById(songId) {
+            const response = await fetchAPI(`/api/songs?ids=${encodeURIComponent(songId)}`);
+            const songs = response?.data;
+            if (Array.isArray(songs)) {
+                return songs.find(song => String(song.id) === String(songId)) || songs[0] || null;
+            }
+            return songs && typeof songs === 'object' ? songs : null;
+        }
+
         function normalizeBackupAPIResponse(songs) {
             return songs.map(song => {
                 const normalizedImage = song.image?.map(img => ({
@@ -3903,6 +4233,7 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
         }
 
         async function loadHome() {
+            const historyKey = history.state?.luneMusicKey;
             showSkeletonLoader('trendingNow', 6);
             showSkeletonLoader('popularAlbums', 6);
             showSkeletonLoader('editorialPicks', 6);
@@ -3919,6 +4250,7 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
 
             await Promise.allSettled(promises);
             updateStats();
+            if (!location.search) saveHistorySnapshot(historyKey, 'home');
         }
 
         async function loadTrendingNow() {
@@ -4068,11 +4400,14 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
         }
 
         async function loadTrendingPlaylists(category = 'all') {
+            const historyKey = history.state?.luneMusicKey;
+            const requestId = ++trendingPlaylistRequest;
             showLoading('trendingPlaylistsGrid');
             const query = category === 'all' ? 'trending' : category;
             const data = await fetchAPI(
                 `/api/search/playlists?query=${encodeURIComponent(query)}&page=0&limit=20`
             );
+            if (requestId !== trendingPlaylistRequest) return;
             const grid = document.getElementById('trendingPlaylistsGrid');
 
             if (data?.data?.results?.length) {
@@ -4081,14 +4416,18 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                 grid.className = 'grid';
                 grid.innerHTML = '<div class="empty-state"><i class="fas fa-exclamation-circle"></i><p>Failed to load</p></div>';
             }
+            saveHistorySnapshot(historyKey, 'trending-playlists');
         }
 
         async function loadTrendingAlbums(category = 'all') {
+            const historyKey = history.state?.luneMusicKey;
+            const requestId = ++trendingAlbumRequest;
             showLoading('trendingAlbumsGrid');
             const query = category === 'all' ? '2024' : category;
             const data = await fetchAPI(
                 `/api/search/albums?query=${encodeURIComponent(query)}&page=0&limit=20`
             );
+            if (requestId !== trendingAlbumRequest) return;
             const grid = document.getElementById('trendingAlbumsGrid');
 
             if (data?.data?.results?.length) {
@@ -4097,16 +4436,19 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                 grid.className = 'grid';
                 grid.innerHTML = '<div class="empty-state"><i class="fas fa-exclamation-circle"></i><p>Failed to load</p></div>';
             }
+            saveHistorySnapshot(historyKey, 'trending-albums');
         }
 
         async function filterPlaylists(category) {
             scrollToTop(true);
+            if (!isApplyingRoute) navigateAppRoute(buildAppRoute(`playlists&category=${encodeURIComponent(category)}`));
             setActiveChip('trending-playlists');
             await loadTrendingPlaylists(category);
         }
 
         async function filterAlbums(category) {
             scrollToTop(true);
+            if (!isApplyingRoute) navigateAppRoute(buildAppRoute(`albums&category=${encodeURIComponent(category)}`));
             setActiveChip('trending-albums');
             await loadTrendingAlbums(category);
         }
@@ -4155,6 +4497,10 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             const btn = document.getElementById('loadMoreBtn');
             const btnText = document.getElementById('loadMoreText');
 
+            if (!isApplyingRoute) {
+                navigateAppRoute(getContextRoute(ctx, (ctx.currentPage || 0) + 1));
+            }
+            const historyKey = history.state?.luneMusicKey;
             ctx.isLoading = true;
             if (btn) btn.disabled = true;
             if (btnText) btnText.textContent = 'Loading...';
@@ -4264,6 +4610,10 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                 if (currentContext === ctx) {
                     if (btn) btn.disabled = false;
                     if (btnText) btnText.textContent = 'Load More';
+                    if (!isApplyingRoute && history.state?.luneMusicKey === historyKey) {
+                        updateCurrentAppRoute(getContextRoute(ctx));
+                    }
+                    saveHistorySnapshot(historyKey, 'search-results');
                 }
             }
         }
@@ -4517,8 +4867,13 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                 // ✅ Scroll to top
                 scrollToTop(false);
 
+                if (!isApplyingRoute) {
+                    const params = new URLSearchParams({ albumid: albumId, name: albumName || 'Album' });
+                    navigateAppRoute(buildAppRoute(params.toString()));
+                }
+                const historyKey = history.state?.luneMusicKey;
                 showLoading('searchResultsGrid');
-                switchTab('search-results');
+                switchTab('search-results', true);
                 document.getElementById('searchResultsTitle').innerHTML = `<i class="fas fa-compact-disc"></i> ${albumName}`;
                 document.getElementById('loadMoreContainer').classList.remove('active');
 
@@ -4535,21 +4890,28 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                     isLoading: false
                 };
 
+                const albumContext = currentContext;
                 const data = await fetchAPI(`/api/albums?id=${albumId}`);
+                if (currentContext !== albumContext) return;
                 if (data?.data?.songs) {
                     currentContext.songs = data.data.songs;
                     currentContext.totalSongs = data.data.songs.length;
                     displaySongs(data.data.songs, 'searchResultsGrid');
                     document.getElementById('searchResultsInfo').innerHTML = `<span><i class="fas fa-music"></i> ${data.data.songs.length} songs</span>`;
                 }
+                saveHistorySnapshot(historyKey, 'search-results');
             }
 
             async function loadOnlinePlaylist(playlistId, playlistUrl, playlistName) {
             // ✅ Scroll to top
             scrollToTop(false);
 
+            if (!isApplyingRoute) {
+                navigateAppRoute(buildAppRoute(`playlistid=${encodeURIComponent(playlistId)}`));
+            }
+            const historyKey = history.state?.luneMusicKey;
             showLoading('searchResultsGrid');
-            switchTab('search-results');
+            switchTab('search-results', true);
             document.getElementById('searchResultsTitle').innerHTML = `<i class="fas fa-list-music"></i> ${playlistName}`;
             document.getElementById('loadMoreContainer').classList.remove('active');
 
@@ -4570,9 +4932,14 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             };
 
             const endpoint = `/api/playlists?id=${playlistId}&page=0&limit=20`;
+            const playlistContext = currentContext;
             const data = await fetchAPI(endpoint);
+            if (currentContext !== playlistContext) return;
 
             if (data?.data?.songs && data.data.songs.length > 0) {
+                currentContext.name = playlistName || data.data.name || 'Playlist';
+                currentContext.url = currentContext.url || data.data.url || '';
+                document.getElementById('searchResultsTitle').innerHTML = `<i class="fas fa-list-music"></i> ${currentContext.name}`;
                 currentContext.songs = data.data.songs;
                 data.data.songs.forEach(s => currentContext.loadedIds.add(s.id));
                 currentContext.totalSongs = data.data.songCount || '?';
@@ -4601,6 +4968,7 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                     const backupEndpoint = `https://jiosaavn-api-codyandersan.vercel.app/playlists?id=${playlistId}`;
                     const backupResponse = await fetch(backupEndpoint);
                     const backupData = await backupResponse.json();
+                    if (currentContext !== playlistContext) return;
 
                     let songs = null;
 
@@ -4638,14 +5006,20 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
                     document.getElementById('searchResultsInfo').innerHTML = '';
                 }
             }
+            saveHistorySnapshot(historyKey, 'search-results');
         }
 
             async function loadArtistSongs(artistId, artistName) {
             // ✅ Scroll to top
             scrollToTop(false);
 
+            if (!isApplyingRoute) {
+                const params = new URLSearchParams({ artistid: artistId, name: artistName || 'Artist' });
+                navigateAppRoute(buildAppRoute(params.toString()));
+            }
+            const historyKey = history.state?.luneMusicKey;
             showLoading('searchResultsGrid');
-            switchTab('search-results');
+            switchTab('search-results', true);
             document.getElementById('searchResultsTitle').innerHTML = `<i class="fas fa-user"></i> ${artistName}`;
             document.getElementById('loadMoreContainer').classList.remove('active');
 
@@ -4664,7 +5038,9 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             };
 
             const endpoint = `/api/artists/${artistId}/songs?page=0&sortBy=popularity&sortOrder=desc`;
+            const artistContext = currentContext;
             const data = await fetchAPI(endpoint);
+            if (currentContext !== artistContext) return;
 
             if (data?.data?.songs && data.data.songs.length > 0) {
                 currentContext.songs = data.data.songs;
@@ -4693,13 +5069,14 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             } else {
                 document.getElementById('searchResultsGrid').innerHTML = '<div class="empty-state"><i class="fas fa-music"></i><p>No songs found</p></div>';
             }
+            saveHistorySnapshot(historyKey, 'search-results');
         }
 
         async function playSongFromData(song, songIndex = -1) {
             if (!song.downloadUrl?.length) {
-                const songData = await fetchAPI(`/api/songs?id=${song.id}`);
-                if (songData?.data?.[0]) {
-                    song = songData.data[0];
+                const songData = await fetchSongById(song.id);
+                if (songData) {
+                    song = songData;
                     if (songIndex >= 0 && currentContext.songs[songIndex]) {
                         currentContext.songs[songIndex] = song;
                     }
@@ -4709,7 +5086,12 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
         }
 
         function playSong(song, songIndex = -1) {
+            if (!isApplyingRoute && song?.id) {
+                navigateAppRoute(buildAppRoute(`song=${encodeURIComponent(song.id)}`));
+            }
             currentSong = song;
+            updatePlayerUI();
+            updateFullscreenPlayerUI();
 
             const quality = settings.audioQuality;
             let downloadUrl = null;
@@ -4772,6 +5154,7 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             updateQueueDisplay();
             updateBadges();
             updateStats();
+            saveCurrentHistorySnapshot();
         }
 
         function togglePlayPause(event) {
@@ -5224,8 +5607,10 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
         }
 
         function openFavorites() {
+            if (!isApplyingRoute) navigateAppRoute(buildAppRoute('favorites'));
             displayFavorites();
             openModal('favoritesModal');
+            saveCurrentHistorySnapshot();
         }
 
         function displayFavorites() {
@@ -5285,8 +5670,10 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
         }
 
         function openRecentlyPlayed() {
+            if (!isApplyingRoute) navigateAppRoute(buildAppRoute('recent'));
             displayRecentlyPlayed();
             openModal('recentModal');
+            saveCurrentHistorySnapshot();
         }
 
         function displayRecentlyPlayed() {
@@ -5435,6 +5822,9 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
         }
 
         function viewUserPlaylist(playlist) {
+            if (!isApplyingRoute) {
+                navigateAppRoute(buildAppRoute(`playlistid=${encodeURIComponent(playlist.id)}&local=1`));
+            }
             closeModal('playlistModal');
             const viewPlaylistTitle = document.getElementById('viewPlaylistTitle');
             if (viewPlaylistTitle) viewPlaylistTitle.textContent = playlist.name;
@@ -5465,6 +5855,7 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             }
 
             openModal('viewPlaylistModal');
+            saveCurrentHistorySnapshot();
         }
 
         function playSongFromMyPlaylist(playlistId, songIndex) {
@@ -5600,7 +5991,10 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             document.body.style.overflow = '';
         }
 
-        function switchTab(tabName) {
+        function switchTab(tabName, skipHistory = false) {
+            if (!skipHistory && !isApplyingRoute) {
+                navigateAppRoute(getTabRoute(tabName));
+            }
             scrollToTop(false);
 
             document.querySelectorAll('.tab').forEach(tab => tab.classList.remove('active'));
@@ -5626,6 +6020,7 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             } else if (tabName === 'my-playlists') {
                 updateMyPlaylistsDisplay();
             }
+            saveCurrentHistorySnapshot();
         }
 
         function openModal(modalId) {
@@ -5638,6 +6033,13 @@ const API_BASE = 'https://jiosaavn-api-kappa-olive.vercel.app';
             const modal = document.getElementById(modalId);
             if (modal) modal.classList.remove('active');
             document.body.style.overflow = '';
+            if (modalId === 'viewPlaylistModal' && !isApplyingRoute &&
+                new URLSearchParams(location.search).get('local') === '1') {
+                closeRouteToPrevious(buildAppRoute('mylist'));
+            } else if ((modalId === 'favoritesModal' || modalId === 'recentModal') && !isApplyingRoute &&
+                (new URLSearchParams(location.search).has('favorites') || new URLSearchParams(location.search).has('recent'))) {
+                closeRouteToPrevious(getTabRoute(getActiveTabName()));
+            }
         }
 
         function updateBadges() {
